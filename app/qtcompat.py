@@ -284,10 +284,19 @@ def _lift_enum(owner, scope_name: str, names: tuple) -> None:
             continue
 
 
+def _alias_exec(cls) -> None:
+    if hasattr(cls, "exec_") or not hasattr(cls, "exec"):
+        return
+
+    def exec_(self, *args, **kwargs):
+        return self.exec(*args, **kwargs)
+
+    cls.exec_ = exec_
+
+
 def _finish_qt() -> None:
     for cls in (QApplication, QDialog, QMessageBox, QMenu, QEventLoop):
-        if not hasattr(cls, "exec_") and hasattr(cls, "exec"):
-            cls.exec_ = cls.exec
+        _alias_exec(cls)
     _lift_enum(QImage, "Format", ("Format_RGB32", "Format_RGB888", "Format_ARGB32"))
     _lift_enum(QEvent, "Type", ("ApplicationActivate",))
 

@@ -21,18 +21,53 @@ class AnalyzeError(Exception):
         self.message = message
 
 
-def _friendly_http_error(exc: urllib.error.HTTPError) -> str:
+def _error_text(exc: urllib.error.HTTPError) -> str:
     try:
-        exc.read()
+        raw = exc.read().decode("utf-8", "replace")
     except Exception:
-        pass
+        return ""
+    message = ""
+    try:
+        data = json.loads(raw) if raw else {}
+    except (json.JSONDecodeError, ValueError):
+        data = {}
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            message = str(err.get("message") or "")
+        elif isinstance(err, str):
+            message = err
+        if not message:
+            message = str(data.get("message") or "")
+    if not message:
+        message = raw
+    message = re.sub(r"\s+", " ", message).strip()
+    return message[:180]
+
+
+def _friendly_http_error(exc: urllib.error.HTTPError, detail: str = "") -> str:
+    low = (detail or "").lower()
     if exc.code in (401, 403):
-        return "打分服务暂时不可用，稍后再试。"
+        return "密钥不对，或这个接口拒绝了。"
     if exc.code == 429:
         return "打分有点挤，等半分钟再试。"
     if exc.code >= 500:
         return "打分服务在抽风，稍后再试。"
+    if exc.code == 404:
+        return "接口地址不对。API 填到 /v1 为止，不要自己加 chat/completions。"
+    if any(word in low for word in ("image", "vision", "multimodal", "image_url")):
+        return "这个模型不能看图。换成能看简历图的模型再试。"
+    if detail:
+        return "接口没接受：%s" % detail[:80]
     return "这次没有跑完，再试一次。"
+
+
+def _plain_payload(data: dict) -> dict:
+    kept = {}
+    for key in ("model", "temperature", "max_tokens", "messages"):
+        if key in data:
+            kept[key] = data[key]
+    return kept
 
 
 def _strip_fences(text: str) -> str:
@@ -314,26 +349,28 @@ def _post_chat(
     try:
         raw, code = _send(payload)
     except urllib.error.HTTPError as exc:
-        if exc.code == 400:
-            try:
-                exc.read()
-            except Exception:
-                pass
-            slim = {
-                "model": model,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "messages": messages,
-                "enable_thinking": False,
-            }
-            try:
-                raw, code = _send(slim)
-            except urllib.error.HTTPError as again:
-                log_write("ai", "http %s %sms" % (again.code, int((time.time() - started) * 1000)))
-                raise AnalyzeError(_friendly_http_error(again)) from again
-        else:
+        detail = _error_text(exc)
+        if exc.code != 400:
             log_write("ai", "http %s %sms" % (exc.code, int((time.time() - started) * 1000)))
-            raise AnalyzeError(_friendly_http_error(exc)) from exc
+            raise AnalyzeError(_friendly_http_error(exc, detail)) from exc
+        try:
+            raw, code = _send(_plain_payload(payload))
+        except urllib.error.HTTPError as again:
+            detail = _error_text(again) or detail
+            low = detail.lower()
+            if "max_tokens" in low or "max_completion_tokens" in low:
+                alt = _plain_payload(payload)
+                if "max_tokens" in alt:
+                    alt["max_completion_tokens"] = alt.pop("max_tokens")
+                try:
+                    raw, code = _send(alt)
+                except urllib.error.HTTPError as third:
+                    detail = _error_text(third) or detail
+                    log_write("ai", "http %s %sms" % (third.code, int((time.time() - started) * 1000)))
+                    raise AnalyzeError(_friendly_http_error(third, detail)) from third
+            else:
+                log_write("ai", "http %s %sms" % (again.code, int((time.time() - started) * 1000)))
+                raise AnalyzeError(_friendly_http_error(again, detail)) from again
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         log_write("ai", "net fail %s %sms" % (type(reason).__name__, int((time.time() - started) * 1000)))

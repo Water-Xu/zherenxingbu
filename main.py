@@ -26,7 +26,7 @@ def _alert(message: str) -> None:
         return
     text = str(message or "启动失败").replace("\\", " ").replace('"', "'").replace("\n", " ")[:240]
     subprocess.call(
-        ["osascript", "-e", 'display alert "这人行不？启动失败" message "%s"' % text]
+        ["osascript", "-e", 'display alert "这人行不？出错了" message "%s"' % text]
     )
 
 
