@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -10,6 +11,7 @@ from typing import Any
 
 from app.applog import write as log_write
 from app.jobs import apply_must_fail_tags, compose_score_prompt, positive_pref_item
+from app.netssl import open_https
 from app.runtime import credentials
 
 
@@ -304,7 +306,7 @@ def _post_chat(
                 "Content-Type": "application/json",
             },
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_https(request, timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
             code = int(getattr(response, "status", 200) or 200)
         return raw, code
@@ -332,8 +334,11 @@ def _post_chat(
         else:
             log_write("ai", "http %s %sms" % (exc.code, int((time.time() - started) * 1000)))
             raise AnalyzeError(_friendly_http_error(exc)) from exc
-    except urllib.error.URLError:
-        log_write("ai", "net fail %sms" % int((time.time() - started) * 1000))
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        log_write("ai", "net fail %s %sms" % (type(reason).__name__, int((time.time() - started) * 1000)))
+        if isinstance(reason, ssl.SSLError):
+            raise AnalyzeError("证书校验失败。对一下电脑时间，或换一个能上网的网络再试。") from None
         raise AnalyzeError("网络连不上，检查一下网络") from None
     except TimeoutError:
         log_write("ai", "timeout")
@@ -399,7 +404,11 @@ def analyze_resume(images_b64: list[str], rules: str, job_name: str = "", prefs:
     system = (
         "你是招聘现场助理。这份简历已经匹配到指定岗位，只按该岗位的录用依据打 0 到 100 的整数分。"
         "录用依据是两段原文拼接：【评分标准】长期稳定，【我们的偏好】可能更新。"
-        "两段都要遵守；偏好里的必备、不要优先于标准里的加分。"
+        "两段都要遵守；偏好里的必备、不要、扣分优先于标准里的加分。"
+        "偏好里每一行都要执行。必备没在简历里写清楚的，总分不得超过 54，并放进 blacklist。"
+        "偏好写了要扣分的情形一旦沾上，总分不得超过 64，不能因为项目写得完整就给 80 分以上。"
+        "偏好写了直接 pass 或黑名单并且简历沾上的，总分不得超过 20。"
+        "分数必须和标签一致：必备没过，就不能是 80 分以上。"
         "不要换岗位，不要用别的岗位标准。"
         "多张图是同一份简历从上到下的连续几页或一张长图切开的几段，必须合在一起看，不要当成多个人。"
         "必须只输出一个短 JSON 对象，不要 Markdown，不要解释，不要长文。"

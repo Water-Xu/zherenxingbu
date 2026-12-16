@@ -6,25 +6,25 @@ import os
 import sys
 from copy import deepcopy
 
-from app.jobs import clone_jobs, migrate_jobs
+from app.jobs import clone_jobs, migrate_jobs, normalize_deleted, utc_stamp
+from app.platform_support import standalone, user_data_dir
 from app.runtime import credentials
 
 APP_DIR_NAME = "ZheRenXingBu"
-USER_KEYS = ("hotkey", "autostart", "jobs", "last_job_id")
+USER_KEYS = ("hotkey", "autostart", "jobs", "last_job_id", "deleted_jobs", "sync_enabled")
 
 DEFAULTS = {
     "hotkey": "Ctrl+Alt+R",
     "autostart": False,
     "jobs": [],
     "last_job_id": "",
+    "deleted_jobs": {},
+    "sync_enabled": True,
 }
 
 
 def appdata_dir() -> str:
-    root = os.environ.get("APPDATA") or os.path.expanduser("~")
-    path = os.path.join(root, APP_DIR_NAME)
-    os.makedirs(path, exist_ok=True)
-    return path
+    return user_data_dir()
 
 
 def config_path() -> str:
@@ -51,6 +51,11 @@ def _user_slice(raw: dict) -> dict:
     jobs, last = migrate_jobs(raw)
     data["jobs"] = jobs
     data["last_job_id"] = last
+    data["deleted_jobs"] = normalize_deleted(raw.get("deleted_jobs"))
+    if "sync_enabled" in raw:
+        data["sync_enabled"] = bool(raw.get("sync_enabled"))
+    if standalone():
+        data["sync_enabled"] = False
     return data
 
 
@@ -76,7 +81,12 @@ def save(data: dict) -> None:
         "autostart": bool((data or {}).get("autostart")),
         "jobs": clone_jobs((data or {}).get("jobs") or []),
         "last_job_id": str((data or {}).get("last_job_id") or ""),
+        "deleted_jobs": normalize_deleted((data or {}).get("deleted_jobs")),
+        "sync_enabled": False if standalone() else bool((data or {}).get("sync_enabled", True)),
     }
+    for job in payload["jobs"]:
+        if isinstance(job, dict) and not str(job.get("updated_at") or ""):
+            job["updated_at"] = utc_stamp()
     if not payload["jobs"]:
         jobs, last = migrate_jobs({})
         payload["jobs"] = jobs

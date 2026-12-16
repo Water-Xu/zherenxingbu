@@ -1,8 +1,8 @@
 # 这人行不？
 
-Windows 上给招聘用的小工具：框选或打开 PDF 简历，按你设的岗位标准打 0–100 分，并把人留在本地招聘进展里。
+给招聘用的小工具：框选或打开 PDF 简历，按你设的岗位标准打 0–100 分，并把人留在本机招聘进展里。
 
-绿色软件，不装 Python 也能用（自己打包成 exe）。打分走你自己配置的 OpenAI 兼容接口。仓库里**不包含**任何模型地址或密钥。
+Windows 打成绿色 exe。Mac 打成单机 `.app`：不联机同步，不检查更新，也不用苹果开发者证书签名。打分走你自己配置的 OpenAI 兼容接口。仓库里**不包含**任何模型地址或密钥。
 
 ## 能做什么
 
@@ -29,7 +29,9 @@ ZRXB_BASE_URL=https://api.openai.com/v1
 ZRXB_MODEL=你的视觉模型名
 ```
 
-也可以不写 `.env`，打开软件后到「设置 → 开发者模式」里填写。填写内容只保存在本机 `%APPDATA%\ZheRenXingBu\`，不会进 git。
+也可以不写 `.env`，打开软件后到「设置 → 开发者模式」里填写。填写内容只存在本机，不会进 git。Windows 在 `%APPDATA%\ZheRenXingBu\`，Mac 在 `~/Library/Application Support/ZheRenXingBu/`。
+
+Mac 上用 Python 3.10–3.12 跑 `python3 main.py` 就是单机版，设置里没有联机同步和检查更新。
 
 ```bat
 python main.py
@@ -42,6 +44,18 @@ python main.py
 ```
 
 产物在 `dist\这人行不.exe`。`.py38` 嵌入式环境和 `dist/` 都不会提交。
+
+## Mac 单机版
+
+没有 Mac 时，推到 `main` 会由 GitHub Actions 在 Apple 芯片上打包。到仓库的 Actions 里下载 `zherenxingbu-mac.zip`。本机有 Mac 时也可以自己打，要用 python.org 的 arm64 Python 3.12，不要用 Intel 版。
+
+```bash
+bash build_mac.sh
+```
+
+产物是 `dist/这人行不-mac.zip`，里面是 `这人行不.app` 和 `先看我.txt`。没有开发者证书，也不会公证。Apple 芯片上脚本会做一次临时签名（`codesign -s -`），只为了系统允许启动，第一次仍要按住 Control 点应用再选「打开」。
+
+框选需要在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选「这人行不」。长图滚动还要在「辅助功能」里勾选。快捷键仍写 `Ctrl+Alt+R`，Mac 上是 Control+Option+R。打分通道在「设置 → 开发者模式」里填，也可以把 `.env` 放在 `.app` 旁边。
 
 ## 给同事怎么用
 

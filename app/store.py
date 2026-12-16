@@ -303,16 +303,9 @@ def save_resume_bundle(pages: list, pdf_path: str, job_id: str, key: str) -> str
 
 
 def open_path(path: str) -> bool:
-    target = (path or "").strip()
-    if not target:
-        return False
-    if not os.path.exists(target):
-        return False
-    try:
-        os.startfile(target)  # type: ignore[attr-defined]
-        return True
-    except OSError:
-        return False
+    from app.platform_support import open_file
+
+    return open_file(path)
 
 
 def clip_prefs(text: str) -> str:

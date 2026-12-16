@@ -1,0 +1,6 @@
+PyQt6>=6.7.1
+pymupdf>=1.24.10
+pyinstaller>=6.10
+Pillow>=10.4.0
+certifi
+pyobjc-framework-Cocoa>=10.3

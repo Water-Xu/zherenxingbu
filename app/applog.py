@@ -11,8 +11,9 @@ _SECRET_RE = re.compile(r"(Bearer\s+)\S+|(sk-[A-Za-z0-9\-_.]+)|(key[=:]\s*)\S+",
 
 
 def _root() -> str:
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    path = os.path.join(base, "ZheRenXingBu", "logs")
+    from app.platform_support import user_data_dir
+
+    path = os.path.join(user_data_dir(), "logs")
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -69,8 +70,6 @@ def open_log() -> bool:
             open(path, "a", encoding="utf-8").close()
         except OSError:
             return False
-    try:
-        os.startfile(path)  # type: ignore[attr-defined]
-        return True
-    except OSError:
-        return False
+    from app.platform_support import open_file
+
+    return open_file(path)

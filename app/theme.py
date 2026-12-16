@@ -46,7 +46,7 @@ def menu_qss() -> str:
         color: #1F2430;
         border: 1px solid #E4E7EE;
         padding: 6px;
-        font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+        font-family: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
         font-size: 14px;
     }
     QMenu::item {
@@ -73,7 +73,7 @@ def menu_qss() -> str:
 def qss() -> str:
     return """
     QWidget {
-        font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+        font-family: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
         font-size: 13px;
         color: #1F2430;
     }

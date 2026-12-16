@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 from ctypes import wintypes
 
 from app.overlay import grab_global_rect
 from app.qtcompat import QEventLoop, QImage, QPainter, QPixmap, QRect, QTimer, Qt
-
-user32 = ctypes.windll.user32
 
 WM_MOUSEWHEEL = 0x020A
 WHEEL_DELTA = 120
@@ -99,7 +98,57 @@ def _overlap_offset(prev: QImage, curr: QImage) -> int:
     return best_off
 
 
+def _send_wheel_mac(x: int, y: int, notches: int) -> None:
+    quartz = getattr(_send_wheel_mac, "_quartz", None)
+    core = getattr(_send_wheel_mac, "_core", None)
+    if quartz is None or core is None:
+        class CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        quartz = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Quartz.framework/Quartz")
+        core = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        quartz.CGWarpMouseCursorPosition.argtypes = [CGPoint]
+        quartz.CGWarpMouseCursorPosition.restype = ctypes.c_int32
+        quartz.CGEventCreate.argtypes = [ctypes.c_void_p]
+        quartz.CGEventCreate.restype = ctypes.c_void_p
+        quartz.CGEventSetType.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        quartz.CGEventSetType.restype = None
+        quartz.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+        quartz.CGEventSetIntegerValueField.restype = None
+        quartz.CGEventSetLocation.argtypes = [ctypes.c_void_p, CGPoint]
+        quartz.CGEventSetLocation.restype = None
+        quartz.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        quartz.CGEventPost.restype = None
+        core.CFRelease.argtypes = [ctypes.c_void_p]
+        core.CFRelease.restype = None
+        _send_wheel_mac._quartz = quartz
+        _send_wheel_mac._core = core
+        _send_wheel_mac._point = CGPoint
+    point = _send_wheel_mac._point(float(x), float(y))
+    quartz.CGWarpMouseCursorPosition(point)
+    event = quartz.CGEventCreate(None)
+    if not event:
+        return
+    try:
+        lines = int(notches)
+        pixels = lines * 48
+        quartz.CGEventSetType(event, 22)
+        quartz.CGEventSetIntegerValueField(event, 11, lines)
+        quartz.CGEventSetIntegerValueField(event, 96, pixels)
+        quartz.CGEventSetIntegerValueField(event, 93, pixels)
+        quartz.CGEventSetLocation(event, point)
+        quartz.CGEventPost(0, event)
+    finally:
+        core.CFRelease(event)
+
+
 def _send_wheel(x: int, y: int, notches: int = -3) -> None:
+    if sys.platform == "darwin":
+        _send_wheel_mac(x, y, notches)
+        return
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
     user32.SetCursorPos(int(x), int(y))
     point = wintypes.POINT(int(x), int(y))
     hwnd = user32.WindowFromPoint(point)

@@ -15,6 +15,7 @@ from app.qtcompat import (
     QIODevice,
     QLinearGradient,
     QMenu,
+    QMessageBox,
     QObject,
     QPainter,
     QPainterPath,
@@ -34,8 +35,16 @@ from app.applog import write as log_write
 from app.ai_client import AnalyzeError, analyze_resume, generate_rules, phrase_pref_item, update_prefs
 from app.autostart import set_autostart
 from app.hotkey import GlobalHotkey
-from app.jobs import has_rules, job_by_id, positive_pref_item
+from app.jobs import has_rules, job_by_id, positive_pref_item, utc_stamp
 from app.main_window import MainWindow
+from app.platform_support import install_ui_font, open_screen_recording_settings, standalone
+from app.version import APP_VERSION
+
+
+def _load(name: str):
+    import importlib
+
+    return importlib.import_module(name)
 from app.overlay import CaptureOverlay
 from app.pdfio import PdfError, render_pdf_pages
 from app.scrollcap import scroll_capture
@@ -195,6 +204,60 @@ class PrefsFeedWorker(QThread):
             self.fail.emit("偏好没更新成功")
 
 
+class SyncWorker(QThread):
+    ok = pyqtSignal(list, dict, dict)
+    fail = pyqtSignal(str)
+
+    def __init__(self, jobs: list, deleted: dict, channel: dict) -> None:
+        super().__init__()
+        self._jobs = list(jobs or [])
+        self._deleted = dict(deleted or {})
+        self._channel = dict(channel or {})
+
+    def run(self) -> None:
+        try:
+            jobs, deleted, channel = _load("app.hub").sync_jobs(self._jobs, self._deleted, self._channel)
+            self.ok.emit(jobs, deleted, channel)
+        except Exception as exc:
+            if type(exc).__name__ == "HubError":
+                self.fail.emit(str(exc))
+                return
+            self.fail.emit("联机失败，稍后再试")
+
+
+class UpdateCheckWorker(QThread):
+    ok = pyqtSignal(dict)
+    fail = pyqtSignal(str)
+
+    def run(self) -> None:
+        try:
+            self.ok.emit(_load("app.hub").fetch_update())
+        except Exception as exc:
+            if type(exc).__name__ == "HubError":
+                self.fail.emit(str(exc))
+                return
+            self.fail.emit("检查更新失败")
+
+
+class UpdateApplyWorker(QThread):
+    ready = pyqtSignal(str)
+    fail = pyqtSignal(str)
+
+    def __init__(self, url: str, sha256: str) -> None:
+        super().__init__()
+        self._url = url
+        self._sha256 = sha256
+
+    def run(self) -> None:
+        try:
+            self.ready.emit(_load("app.updater").download_release(self._url, self._sha256))
+        except Exception as exc:
+            if type(exc).__name__ == "HubError":
+                self.fail.emit(str(exc))
+                return
+            self.fail.emit("新版本下载失败")
+
+
 class App(QObject):
     def __init__(self, qt: QApplication) -> None:
         super().__init__()
@@ -212,8 +275,16 @@ class App(QObject):
         self._gen_worker = None
         self._prefs_worker = None
         self._phrase_worker = None
+        self._sync_worker = None
+        self._update_worker = None
+        self._apply_worker = None
         self._pending_prefs = None
         self._resume_path = ""
+        self._sync_again = False
+        self._applying_sync = False
+        self._quiet_update = True
+        self._apply_after_check = False
+        self._update_info = {}
 
         self.host = QWidget()
         self.host.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
@@ -248,6 +319,10 @@ class App(QObject):
         self.main.progress_status_changed.connect(self._on_progress_status)
         self.main.progress_open_resume.connect(self._on_open_resume)
         self.main.tag_pref_requested.connect(self._phrase_tag_pref)
+        self.main.job_removed.connect(self._on_job_removed)
+        self.main.sync_now_requested.connect(lambda: self._schedule_sync(0))
+        self.main.check_update_requested.connect(lambda: self._check_update(quiet=False))
+        self.main.apply_update_requested.connect(self._apply_update)
 
         self._pref_timer = QTimer(self)
         self._pref_timer.setSingleShot(True)
@@ -258,7 +333,7 @@ class App(QObject):
         self.hotkey.pressed.connect(self._hotkey_pressed)
 
         self.tray = QSystemTrayIcon(make_icon(), self.host)
-        self.tray.setToolTip("%s  %s" % (APP_NAME, self.cfg.get("hotkey")))
+        self.tray.setToolTip("%s  %s  v%s" % (APP_NAME, self.cfg.get("hotkey"), APP_VERSION))
         menu = QMenu()
         fusion = QStyleFactory.create("Fusion")
         if fusion is not None:
@@ -275,11 +350,30 @@ class App(QObject):
         menu.addAction(act_main)
         menu.addAction(act_cap)
         menu.addAction(act_pdf)
+        if not standalone():
+            act_upd = QAction("检查更新", self.host)
+            act_upd.triggered.connect(lambda: self._check_update(quiet=False))
+            menu.addAction(act_upd)
         menu.addSeparator()
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_clicked)
         self.tray.show()
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(800)
+        self._sync_timer.timeout.connect(self._run_sync)
+        self._sync_loop = QTimer(self)
+        self._sync_loop.setInterval(90 * 1000)
+        self._sync_loop.timeout.connect(lambda: self._schedule_sync(0))
+        self._update_loop = QTimer(self)
+        self._update_loop.setInterval(4 * 60 * 60 * 1000)
+        self._update_loop.timeout.connect(lambda: self._check_update(quiet=True))
+        if not standalone() and bool(self.cfg.get("sync_enabled", True)):
+            self._sync_loop.start()
+        if not standalone():
+            self._update_loop.start()
 
         self._bind_hotkey(announce=False)
         log_write("app", "start")
@@ -288,6 +382,25 @@ class App(QObject):
             500,
             lambda: self._balloon("按 %s 截简历，点托盘图标打开窗口" % self.cfg.get("hotkey")),
         )
+        if not standalone():
+            QTimer.singleShot(900, lambda: self._schedule_sync(0))
+            QTimer.singleShot(1800, lambda: self._check_update(quiet=True))
+        if standalone():
+            from app.qtcompat import QEvent
+
+            self._mac_activate = QEvent.ApplicationActivate
+            self.qt.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if (
+            standalone()
+            and event.type() == getattr(self, "_mac_activate", None)
+            and not self._capturing
+            and not self.overlay.isVisible()
+            and not self.main.isVisible()
+        ):
+            self.open_main()
+        return False
 
     def _balloon(self, text: str) -> None:
         self.tray.showMessage(APP_NAME, text, QSystemTrayIcon.MessageIcon.Information, 4000)
@@ -313,7 +426,7 @@ class App(QObject):
             self.hotkey.bind(self.qt, str(self.cfg.get("hotkey") or "Ctrl+Alt+R"))
         except Exception as exc:
             self.tray.setToolTip("%s  快捷键无效" % APP_NAME)
-            self._balloon("这组快捷键被占用了，去设置里换一组")
+            self._balloon(str(exc).strip() or "这组快捷键被占用了，去设置里换一组")
             return
         self.tray.setToolTip("%s  %s" % (APP_NAME, self.cfg.get("hotkey")))
         if announce:
@@ -330,12 +443,174 @@ class App(QObject):
             self.main.set_score_job(last)
         config.save(self.cfg)
         self.cfg = config.load()
+        if not self._applying_sync:
+            self._schedule_sync()
+
+    def _on_job_removed(self, job_id: str) -> None:
+        target = str(job_id or "").strip()
+        if not target:
+            return
+        deleted = dict(self.cfg.get("deleted_jobs") or {})
+        deleted[target] = utc_stamp()
+        self.cfg["deleted_jobs"] = deleted
+        config.save(self.cfg)
+        self._schedule_sync()
+
+    def _schedule_sync(self, delay: int = 800) -> None:
+        if standalone() or not bool(self.cfg.get("sync_enabled", True)):
+            return
+        if delay <= 0:
+            self._sync_timer.stop()
+            self._run_sync()
+            return
+        self._sync_timer.start(delay)
+
+    def _run_sync(self) -> None:
+        if standalone() or not bool(self.cfg.get("sync_enabled", True)):
+            return
+        if self._sync_worker is not None and self._sync_worker.isRunning():
+            self._sync_again = True
+            return
+        self.main.editor.flush_pending()
+        from app.runtime import channel_for_sync
+
+        worker = SyncWorker(
+            self.cfg.get("jobs") or [],
+            self.cfg.get("deleted_jobs") or {},
+            channel_for_sync(),
+        )
+        worker.ok.connect(self._on_sync_ok)
+        worker.fail.connect(self._on_sync_fail)
+        self._sync_worker = worker
+        self.main.set_sync_status("正在同步…")
+        worker.start()
+
+    def _on_sync_ok(self, jobs: list, deleted: dict, channel: dict) -> None:
+        self._applying_sync = True
+        try:
+            self.cfg["jobs"] = jobs
+            self.cfg["deleted_jobs"] = deleted
+            last = str(self.cfg.get("last_job_id") or "")
+            if last and job_by_id(jobs, last) is None:
+                last = str((jobs[0].get("id") if jobs else "") or "")
+                self.cfg["last_job_id"] = last
+            config.save(self.cfg)
+            self.cfg = config.load()
+            self.main.apply_synced_jobs(self.cfg.get("jobs") or [])
+            if last:
+                self.main.set_score_job(last)
+            from app.runtime import apply_remote_channel
+
+            changed = apply_remote_channel(channel if isinstance(channel, dict) else {})
+            self.main.apply_synced_channel(changed)
+            self.main.set_sync_status("岗位和打分通道已同步")
+        finally:
+            self._applying_sync = False
+        if self._sync_again:
+            self._sync_again = False
+            self._schedule_sync(400)
+
+    def _on_sync_fail(self, message: str) -> None:
+        self.main.set_sync_status(message)
+
+    def _check_update(self, quiet: bool = True) -> None:
+        if standalone():
+            return
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        self._quiet_update = quiet
+        if not quiet:
+            self.main.set_update_status("正在检查更新…")
+        worker = UpdateCheckWorker()
+        worker.ok.connect(self._on_update_info)
+        worker.fail.connect(self._on_update_fail)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_info(self, info: dict) -> None:
+        self._update_info = info if isinstance(info, dict) else {}
+        ver = str(self._update_info.get("version") or "")
+        if self._apply_after_check:
+            self._apply_after_check = False
+            if self._update_info.get("newer"):
+                self._start_download(self._update_info)
+            else:
+                self.main.set_update_status("已经是最新版 %s" % APP_VERSION)
+            return
+        if self._update_info.get("newer"):
+            self.main.set_update_status("有新版本 %s" % ver)
+            if self._quiet_update:
+                self._balloon("有新版本 %s，去设置里更新" % ver)
+            else:
+                self._ask_update()
+            return
+        text = "已是最新版 %s" % APP_VERSION
+        if ver:
+            text = "已是最新版（服务器 %s）" % ver
+        self.main.set_update_status(text)
+        if not self._quiet_update:
+            self._balloon(text)
+
+    def _on_update_fail(self, message: str) -> None:
+        self.main.set_update_status(message)
+        self._apply_after_check = False
+        if not self._quiet_update:
+            self._balloon(message)
+
+    def _ask_update(self) -> None:
+        info = self._update_info or {}
+        box = QMessageBox(self.main)
+        box.setWindowTitle(APP_NAME)
+        notes = str(info.get("notes") or "").strip()
+        text = "发现新版本 %s，要现在更新吗？" % (info.get("version") or "")
+        if notes:
+            text = "%s\n\n%s" % (text, notes)
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if box.exec_() == QMessageBox.StandardButton.Yes:
+            self._apply_update()
+
+    def _apply_update(self) -> None:
+        if standalone():
+            return
+        info = self._update_info or {}
+        if not info.get("url"):
+            if self._update_worker is not None and self._update_worker.isRunning():
+                return
+            self._apply_after_check = True
+            self._check_update(quiet=False)
+            return
+        if not info.get("newer"):
+            self.main.set_update_status("已经是最新版 %s" % APP_VERSION)
+            return
+        self._start_download(info)
+
+    def _start_download(self, info: dict) -> None:
+        if self._apply_worker is not None and self._apply_worker.isRunning():
+            return
+        self.main.set_update_status("正在下载新版本…")
+        worker = UpdateApplyWorker(str(info.get("url") or ""), str(info.get("sha256") or ""))
+        worker.ready.connect(self._on_update_ready)
+        worker.fail.connect(self._on_update_fail)
+        self._apply_worker = worker
+        worker.start()
+
+    def _on_update_ready(self, path: str) -> None:
+        self.main.set_update_status("即将重启并替换…")
+        try:
+            _load("app.updater").apply_and_restart(path)
+        except Exception as exc:
+            message = str(exc).strip() or "更新失败"
+            self.main.set_update_status(message)
+            self._balloon(message)
 
     def _on_channel(self) -> None:
         from app.runtime import credentials
 
         credentials.cache_clear()
         log_write("app", "channel updated")
+        if not self._applying_sync:
+            self._schedule_sync()
 
     def _on_prefs(self, data: dict) -> None:
         self._pending_prefs = data
@@ -364,9 +639,11 @@ class App(QObject):
         data = self._pending_prefs or {}
         hotkey = str(data.get("hotkey") or self.cfg.get("hotkey") or "Ctrl+Alt+R")
         autostart = bool(data.get("autostart"))
+        sync_enabled = bool(data.get("sync_enabled", self.cfg.get("sync_enabled", True)))
         changed = hotkey != self.cfg.get("hotkey") or autostart != bool(self.cfg.get("autostart"))
         self.cfg["hotkey"] = hotkey
         self.cfg["autostart"] = autostart
+        self.cfg["sync_enabled"] = sync_enabled
         config.save(self.cfg)
         self.cfg = config.load()
         try:
@@ -375,6 +652,15 @@ class App(QObject):
             pass
         if changed:
             self._bind_hotkey(announce=True)
+        if standalone():
+            return
+        if sync_enabled:
+            if not self._sync_loop.isActive():
+                self._sync_loop.start()
+            self._schedule_sync(0)
+        else:
+            self._sync_loop.stop()
+            self.main.set_sync_status("联机同步已关闭")
 
     def _reset_pages(self) -> None:
         self._pages = []
@@ -459,7 +745,13 @@ class App(QObject):
         self.main.activateWindow()
 
     def _on_cancelled(self) -> None:
+        err = str(getattr(self.overlay, "last_error", "") or "")
+        self.overlay.last_error = ""
         self._restore_main()
+        if err:
+            self._balloon(err)
+            if "屏幕录制" in err:
+                open_screen_recording_settings()
         if self._pages:
             self.main.show_collecting(self._pages, from_pdf=self._from_pdf_only())
 
@@ -473,6 +765,8 @@ class App(QObject):
         QTimer.singleShot(40, lambda: self._finish_long(pixmap, rect))
 
     def _finish_long(self, first: QPixmap, rect) -> None:
+        if standalone():
+            self.qt.processEvents()
         try:
             long_img, scrolled = scroll_capture(rect, first)
         except Exception:
@@ -718,6 +1012,7 @@ class App(QObject):
 
 def run() -> None:
     qt = QApplication([])
+    install_ui_font(qt)
     qt.setApplicationName(APP_NAME)
     qt.setQuitOnLastWindowClosed(False)
     qt.setStyleSheet(qss())

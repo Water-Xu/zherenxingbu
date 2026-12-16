@@ -70,6 +70,11 @@ def main() -> None:
     ico_path = out_dir / "icon.ico"
     images[-1].save(ico_path, format="ICO", sizes=[(im.width, im.height) for im in images])
     images[-1].save(out_dir / "icon.png")
+    try:
+        icns = [build(size) for size in (16, 32, 64, 128, 256, 512, 1024)]
+        icns[-1].save(out_dir / "icon.icns", format="ICNS", append_images=icns[:-1])
+    except Exception as exc:
+        print("icon.icns skipped: %s" % exc)
     print(ico_path)
 
 

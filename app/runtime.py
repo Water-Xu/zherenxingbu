@@ -3,14 +3,32 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from datetime import datetime, timezone
 from functools import lru_cache
+
+from app.platform_support import user_data_dir
 
 _MASK = 0xA7
 
 
+def _dotenv_paths() -> list:
+    paths = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        paths.append(os.path.join(exe_dir, ".env"))
+        if sys.platform == "darwin":
+            paths.append(os.path.abspath(os.path.join(exe_dir, "..", "..", "..", ".env")))
+    return paths
+
+
 def _load_dotenv() -> None:
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-    if not os.path.isfile(path):
+    path = ""
+    for candidate in _dotenv_paths():
+        if os.path.isfile(candidate):
+            path = candidate
+            break
+    if not path:
         return
     try:
         handle = open(path, "r", encoding="utf-8")
@@ -34,10 +52,7 @@ _load_dotenv()
 
 
 def _appdata() -> str:
-    root = os.environ.get("APPDATA") or os.path.expanduser("~")
-    path = os.path.join(root, "ZheRenXingBu")
-    os.makedirs(path, exist_ok=True)
-    return path
+    return user_data_dir()
 
 
 def _xor_bytes(raw: bytes) -> bytes:
@@ -60,6 +75,10 @@ def builtin_credentials() -> dict[str, str]:
     }
 
 
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def load_overrides() -> dict:
     path = override_path()
     if not os.path.exists(path):
@@ -76,16 +95,40 @@ def load_overrides() -> dict:
         "base_url": str(data.get("base_url") or "").strip().rstrip("/"),
         "model": str(data.get("model") or "").strip(),
         "log_enabled": bool(data.get("log_enabled")),
+        "updated_at": str(data.get("updated_at") or ""),
     }
 
 
-def save_overrides(payload: dict) -> None:
+def _channel_fields(data: dict) -> dict:
+    return {
+        "api_key": str((data or {}).get("api_key") or "").strip(),
+        "base_url": str((data or {}).get("base_url") or "").strip().rstrip("/"),
+        "model": str((data or {}).get("model") or "").strip(),
+    }
+
+
+def save_overrides(payload: dict, keep_stamp: bool = False) -> None:
     current = load_overrides()
+    fields = _channel_fields(
+        {
+            "api_key": payload.get("api_key") or current.get("api_key") or "",
+            "base_url": payload.get("base_url") or current.get("base_url") or "",
+            "model": payload.get("model") or current.get("model") or "",
+        }
+    )
+    if keep_stamp:
+        stamp = str(payload.get("updated_at") or current.get("updated_at") or "")
+    else:
+        changed = any(fields[key] != str(current.get(key) or "") for key in fields)
+        stamp = str(current.get("updated_at") or "")
+        if changed or (not stamp and any(fields.values())):
+            stamp = _utc_stamp()
     next_data = {
-        "api_key": str(payload.get("api_key") or current.get("api_key") or "").strip(),
-        "base_url": str(payload.get("base_url") or current.get("base_url") or "").strip().rstrip("/"),
-        "model": str(payload.get("model") or current.get("model") or "").strip(),
+        "api_key": fields["api_key"],
+        "base_url": fields["base_url"],
+        "model": fields["model"],
         "log_enabled": bool(payload.get("log_enabled")) if "log_enabled" in payload else bool(current.get("log_enabled")),
+        "updated_at": stamp,
     }
     blob = _xor_bytes(json.dumps(next_data, ensure_ascii=False).encode("utf-8"))
     path = override_path()
@@ -94,6 +137,48 @@ def save_overrides(payload: dict) -> None:
         handle.write(blob)
     os.replace(tmp, path)
     credentials.cache_clear()
+
+
+def channel_for_sync() -> dict:
+    current = load_overrides()
+    fields = _channel_fields(current)
+    if any(fields.values()) and not str(current.get("updated_at") or ""):
+        save_overrides(current)
+        current = load_overrides()
+        fields = _channel_fields(current)
+    return {
+        "model": fields["model"],
+        "api_key": fields["api_key"],
+        "base_url": fields["base_url"],
+        "updated_at": str(current.get("updated_at") or ""),
+    }
+
+
+def apply_remote_channel(remote: dict) -> bool:
+    if not isinstance(remote, dict):
+        return False
+    stamp = str(remote.get("updated_at") or "")
+    if not stamp:
+        return False
+    current = load_overrides()
+    local = str(current.get("updated_at") or "")
+    if local and local > stamp:
+        return False
+    fields = _channel_fields(remote)
+    same = local == stamp and all(fields[key] == str(current.get(key) or "") for key in fields)
+    if same:
+        return False
+    save_overrides(
+        {
+            "api_key": fields["api_key"],
+            "base_url": fields["base_url"],
+            "model": fields["model"],
+            "updated_at": stamp,
+            "log_enabled": bool(current.get("log_enabled")),
+        },
+        keep_stamp=True,
+    )
+    return True
 
 
 def log_enabled() -> bool:

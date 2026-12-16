@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from app.jobs import MAX_JOBS, NAME_MAX, apply_tag_feedback, empty_job, has_rules, positive_pref_item
+from app.jobs import MAX_JOBS, NAME_MAX, apply_tag_feedback, empty_job, has_rules, positive_pref_item, utc_stamp
 from app.qtcompat import (
     QApplication,
     QComboBox,
@@ -32,6 +32,7 @@ from app.progress import ProgressPanel
 from app.settings_page import SettingsPanel
 from app.store import format_brief
 from app.theme import BG, BRAND, BRAND_LINE, CARD, CARD_SOFT, LINE, MUTED, TEXT, WARN, score_color, score_label
+from app.version import APP_VERSION
 from app.widgets import (
     Chip,
     FitScrollArea,
@@ -137,6 +138,7 @@ class JobEditorPanel(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._job_id = ""
+        self._updated_at = ""
         self._mute = False
         self.setMinimumWidth(360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
@@ -149,7 +151,7 @@ class JobEditorPanel(QWidget):
         title.setStyleSheet("color:%s;" % TEXT.name())
         title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         layout.addWidget(title)
-        tip = QLabel("打分时会把评分标准和偏好拼在一起。改偏好不用重生成标准。")
+        tip = QLabel("打分时会把评分标准和偏好拼在一起。改偏好不用重生成标准。岗位会联机同步，冲突留最后改的那份。")
         tip.setWordWrap(True)
         tip.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         tip.setStyleSheet("color:%s; font-size:12px;" % MUTED.name())
@@ -216,6 +218,7 @@ class JobEditorPanel(QWidget):
         self._mute = True
         self._save_timer.stop()
         self._job_id = str(job.get("id") or "")
+        self._updated_at = str(job.get("updated_at") or "")
         self.name.setText(str(job.get("name") or ""))
         self.jd.setPlainText(str(job.get("jd") or ""))
         self.prefs.setPlainText(str(job.get("prefs") or ""))
@@ -231,7 +234,11 @@ class JobEditorPanel(QWidget):
         job["jd"] = self.jd.toPlainText()
         job["prefs"] = self.prefs.toPlainText()
         job["rules"] = self.rules.toPlainText()
+        job["updated_at"] = self._updated_at
         return job
+
+    def touch(self) -> None:
+        self._updated_at = utc_stamp()
 
     def set_rules(self, text: str, hint: str = None) -> None:
         self._mute = True
@@ -242,9 +249,11 @@ class JobEditorPanel(QWidget):
             self.gen_hint.setText(hint)
         self._mute = False
 
-    def set_prefs(self, text: str) -> None:
+    def set_prefs(self, text: str, stamp: str = "") -> None:
         self._mute = True
         self.prefs.setPlainText(text)
+        if stamp:
+            self._updated_at = str(stamp)
         self._mute = False
 
     def set_generating(self, busy: bool) -> None:
@@ -735,6 +744,7 @@ class MainWindow(QWidget):
     again_requested = pyqtSignal()
     generate_requested = pyqtSignal(dict)
     jobs_saved = pyqtSignal(list, str)
+    job_removed = pyqtSignal(str)
     prefs_changed = pyqtSignal(dict)
     score_job_changed = pyqtSignal(str)
     job_switched = pyqtSignal(str)
@@ -742,6 +752,9 @@ class MainWindow(QWidget):
     progress_open_resume = pyqtSignal(str)
     channel_changed = pyqtSignal()
     tag_pref_requested = pyqtSignal(str, str, str)
+    check_update_requested = pyqtSignal()
+    apply_update_requested = pyqtSignal()
+    sync_now_requested = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__(None)
@@ -763,9 +776,12 @@ class MainWindow(QWidget):
         title.setStyleSheet("color:%s;" % TEXT.name())
         sub = QLabel("截简历，看得分")
         sub.setStyleSheet("color:%s; font-size:13px; padding-left:10px;" % MUTED.name())
+        ver = QLabel(APP_VERSION)
+        ver.setStyleSheet("color:%s; font-size:12px;" % MUTED.name())
         head.addWidget(title)
         head.addWidget(sub)
         head.addStretch()
+        head.addWidget(ver)
         root.addLayout(head)
 
         self.job_list = JobListPanel()
@@ -875,6 +891,9 @@ class MainWindow(QWidget):
         self.progress.open_resume.connect(self.progress_open_resume.emit)
         self.settings.prefs_changed.connect(self.prefs_changed.emit)
         self.settings.channel_changed.connect(self.channel_changed.emit)
+        self.settings.sync_requested.connect(self.sync_now_requested.emit)
+        self.settings.check_update_requested.connect(self.check_update_requested.emit)
+        self.settings.apply_update_requested.connect(self.apply_update_requested.emit)
         self.tabs.currentChanged.connect(self._on_tab)
         self._fit_startup_size()
 
@@ -916,6 +935,21 @@ class MainWindow(QWidget):
 
     def load_prefs(self, cfg: dict) -> None:
         self.settings.load(cfg)
+
+    def apply_synced_jobs(self, jobs: list) -> None:
+        pick = str(self.editor.collect().get("id") or "")
+        score = self.bench.score_job_id()
+        self.load_jobs(jobs, pick, score or pick)
+
+    def apply_synced_channel(self, changed: bool) -> None:
+        if changed:
+            self.settings.apply_remote_channel()
+
+    def set_sync_status(self, text: str) -> None:
+        self.settings.set_sync_status(text)
+
+    def set_update_status(self, text: str) -> None:
+        self.settings.set_update_status(text)
 
     def load_jobs(self, jobs: list, selected_id: str = "", score_job_id: str = "") -> None:
         self._jobs = list(jobs or [])
@@ -960,6 +994,7 @@ class MainWindow(QWidget):
             self._jobs.append(current)
 
     def _flush_jobs(self) -> None:
+        self.editor.touch()
         self._sync_editor_into_jobs()
         current = self.editor.collect()
         job_id = str(current.get("id") or "")
@@ -990,6 +1025,7 @@ class MainWindow(QWidget):
         self.editor.flush_pending()
         self._sync_editor_into_jobs()
         job = empty_job()
+        job["updated_at"] = utc_stamp()
         self._jobs.append(job)
         self.editor.load_job(job)
         self.jobs_saved.emit(list(self._jobs), job["id"])
@@ -1019,8 +1055,10 @@ class MainWindow(QWidget):
         self._jobs = [item for item in self._jobs if item.get("id") != target]
         if not self._jobs:
             self._jobs = [empty_job()]
+            self._jobs[0]["updated_at"] = utc_stamp()
         nxt = self._jobs[0]
         self.editor.load_job(nxt)
+        self.job_removed.emit(str(target))
         self.jobs_saved.emit(list(self._jobs), nxt["id"])
         self.job_list.reload(self._jobs, nxt["id"])
         self.bench.reload_jobs(self._jobs, self.bench.score_job_id() or nxt["id"])
@@ -1039,14 +1077,19 @@ class MainWindow(QWidget):
         text = (prefs or "").strip()
         if not job_id or not text:
             return
+        found = None
         for index, job in enumerate(self._jobs):
             if job.get("id") == job_id:
                 updated = dict(job)
                 updated["prefs"] = text
+                updated["updated_at"] = utc_stamp()
                 self._jobs[index] = updated
+                found = updated
                 break
+        if found is None:
+            return
         if self.editor.collect().get("id") == job_id:
-            self.editor.set_prefs(text)
+            self.editor.set_prefs(text, found.get("updated_at"))
         self.jobs_saved.emit(list(self._jobs), self.editor.collect()["id"])
         self.job_list.reload(self._jobs, self.editor.collect()["id"])
         self.bench.reload_jobs(self._jobs, self.bench.score_job_id())
@@ -1099,7 +1142,7 @@ class MainWindow(QWidget):
         updated, _changed = apply_tag_feedback(target, kind, token)
         self._jobs[index] = updated
         if self.editor.collect().get("id") == job_id:
-            self.editor.set_prefs(str(updated.get("prefs") or ""))
+            self.editor.set_prefs(str(updated.get("prefs") or ""), str(updated.get("updated_at") or ""))
         self.jobs_saved.emit(list(self._jobs), self.editor.collect()["id"])
         self.job_list.update_row(
             job_id,

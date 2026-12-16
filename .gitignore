@@ -4,6 +4,9 @@ __pycache__/
 *.pyd
 .Python
 .py38/
+.venv-mac/
+assets/icon.icns
+assets/icon.iconset/
 build/
 dist/
 *.spec.bak
@@ -20,3 +23,4 @@ python-3.8.10-embed-amd64.zip
 .idea/
 .DS_Store
 Thumbs.db
+server/data/

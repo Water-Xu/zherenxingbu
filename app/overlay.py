@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
+
 from app.qtcompat import (
     QColor,
     QCursor,
@@ -67,7 +72,106 @@ def crop_virtual(canvas: QPixmap, virtual: QRect, dpr: float, local: QRect) -> Q
     return piece
 
 
+def _looks_blank(pix: QPixmap) -> bool:
+    if pix is None or pix.isNull() or pix.width() < 2 or pix.height() < 2:
+        return True
+    image = pix.toImage()
+    if image.isNull():
+        return True
+    hits = 0
+    total = 0
+    step_x = max(1, image.width() // 8)
+    step_y = max(1, image.height() // 6)
+    for y in range(0, image.height(), step_y):
+        for x in range(0, image.width(), step_x):
+            total += 1
+            color = image.pixelColor(x, y)
+            if color.red() < 8 and color.green() < 8 and color.blue() < 8:
+                hits += 1
+    return total > 0 and (hits / float(total)) > 0.92
+
+
+def _screencapture_rect(geo: QRect) -> QPixmap:
+    fd, path = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    cmd = [
+        "screencapture",
+        "-x",
+        "-t",
+        "png",
+        "-R",
+        "%d,%d,%d,%d" % (geo.x(), geo.y(), max(1, geo.width()), max(1, geo.height())),
+        path,
+    ]
+    try:
+        subprocess.run(cmd, timeout=8, check=False)
+        pix = QPixmap(path)
+    except Exception:
+        pix = QPixmap()
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return pix
+
+
+def _canvas_from_grab(grab: QPixmap, geo: QRect, dpr: float) -> tuple:
+    width = max(1, int(geo.width() * dpr))
+    height = max(1, int(geo.height() * dpr))
+    canvas = QPixmap(width, height)
+    canvas.fill(Qt.GlobalColor.black)
+    painter = QPainter(canvas)
+    painter.drawPixmap(QRect(0, 0, width, height), grab, QRect(0, 0, grab.width(), grab.height()))
+    painter.end()
+    canvas.setDevicePixelRatio(dpr)
+    return canvas, QRect(geo), dpr
+
+
+def grab_current_screen():
+    screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    if screen is None:
+        return QPixmap(), QRect(), 1.0, "没有找到屏幕"
+    geo = screen.geometry()
+    dpr = float(screen.devicePixelRatio() or 1.0)
+    grab = screen.grabWindow(0)
+    if _looks_blank(grab):
+        grab = _screencapture_rect(geo)
+        if not grab.isNull() and geo.width() > 0:
+            dpr = max(1.0, grab.width() / float(geo.width()))
+    if _looks_blank(grab):
+        return (
+            QPixmap(),
+            QRect(),
+            1.0,
+            "需要允许屏幕录制：系统设置 → 隐私与安全性 → 屏幕录制，勾选「这人行不」，然后重新打开。",
+        )
+    canvas, virtual, dpr = _canvas_from_grab(grab, geo, dpr)
+    return canvas, virtual, dpr, ""
+
+
+def _grab_global_rect_mac(rect: QRect) -> QPixmap:
+    if rect.width() < 2 or rect.height() < 2:
+        return QPixmap()
+    screen = QGuiApplication.screenAt(rect.center()) or QGuiApplication.primaryScreen()
+    if screen is None:
+        return QPixmap()
+    geo = screen.geometry()
+    dpr = float(screen.devicePixelRatio() or 1.0)
+    grab = screen.grabWindow(0)
+    if _looks_blank(grab):
+        grab = _screencapture_rect(geo)
+        if not grab.isNull() and geo.width() > 0:
+            dpr = max(1.0, grab.width() / float(geo.width()))
+    if _looks_blank(grab):
+        return QPixmap()
+    canvas, virtual, dpr = _canvas_from_grab(grab, geo, dpr)
+    local = QRect(rect.x() - virtual.x(), rect.y() - virtual.y(), rect.width(), rect.height())
+    return crop_virtual(canvas, virtual, dpr, local)
+
+
 def grab_global_rect(rect: QRect) -> QPixmap:
+    if sys.platform == "darwin":
+        return _grab_global_rect_mac(rect)
     canvas, virtual, dpr = grab_virtual_desktop()
     if canvas.isNull() or rect.width() < 2 or rect.height() < 2:
         return QPixmap()
@@ -81,11 +185,10 @@ class CaptureOverlay(QWidget):
 
     def __init__(self) -> None:
         super().__init__(None)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+        if sys.platform != "darwin":
+            flags = flags | Qt.WindowType.Tool
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
@@ -96,11 +199,18 @@ class CaptureOverlay(QWidget):
         self._dragging = False
         self._dpr = 1.0
         self._page_no = 1
+        self.last_error = ""
 
     def start(self, page_no: int = 1) -> None:
         self._page_no = max(1, int(page_no))
-        shot, virtual, dpr = grab_virtual_desktop()
+        self.last_error = ""
+        if sys.platform == "darwin":
+            shot, virtual, dpr, err = grab_current_screen()
+        else:
+            shot, virtual, dpr = grab_virtual_desktop()
+            err = ""
         if shot.isNull() or virtual.isEmpty():
+            self.last_error = err or "没有截到屏幕"
             self.cancelled.emit()
             return
         self._shot = shot
@@ -111,6 +221,12 @@ class CaptureOverlay(QWidget):
         self._current = QPoint()
         self.setGeometry(virtual)
         self.show()
+        if sys.platform == "darwin":
+            handle = self.windowHandle()
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            if handle is not None and screen is not None:
+                handle.setScreen(screen)
+            self.showFullScreen()
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
