@@ -388,8 +388,12 @@ class App(QObject):
         if standalone():
             from app.qtcompat import QEvent
 
-            self._mac_activate = QEvent.ApplicationActivate
-            self.qt.installEventFilter(self)
+            activate = getattr(QEvent, "ApplicationActivate", None)
+            if activate is None:
+                activate = getattr(getattr(QEvent, "Type", None), "ApplicationActivate", None)
+            if activate is not None:
+                self._mac_activate = activate
+                self.qt.installEventFilter(self)
 
     def eventFilter(self, obj, event):
         if (

@@ -271,16 +271,25 @@ def _install_qt5_names_body() -> None:
     )
 
 
+def _lift_enum(owner, scope_name: str, names: tuple) -> None:
+    scoped = getattr(owner, scope_name, None)
+    if scoped is None:
+        return
+    for name in names:
+        if hasattr(owner, name) or not hasattr(scoped, name):
+            continue
+        try:
+            setattr(owner, name, getattr(scoped, name))
+        except Exception:
+            continue
+
+
 def _finish_qt() -> None:
     for cls in (QApplication, QDialog, QMessageBox, QMenu, QEventLoop):
         if not hasattr(cls, "exec_") and hasattr(cls, "exec"):
             cls.exec_ = cls.exec
-    image_format = getattr(QImage, "Format", None)
-    if image_format is None:
-        return
-    for name in ("Format_RGB32", "Format_RGB888", "Format_ARGB32"):
-        if not hasattr(QImage, name) and hasattr(image_format, name):
-            setattr(QImage, name, getattr(image_format, name))
+    _lift_enum(QImage, "Format", ("Format_RGB32", "Format_RGB888", "Format_ARGB32"))
+    _lift_enum(QEvent, "Type", ("ApplicationActivate",))
 
 
 _install_qt5_names()
